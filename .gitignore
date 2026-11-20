@@ -1,0 +1,7 @@
+cat << 'EOF' > .gitignore
+bin/
+obj/
+*.db
+*.user
+.vs/
+EOF
