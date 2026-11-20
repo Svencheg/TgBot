@@ -11,7 +11,10 @@ Console.WriteLine("1. Старт программы...");
 
 // Объявляем переменные снаружи try, чтобы их видели все функции ниже
 DatabaseService db = null!;
-IIntentService intentService = new DummyIntentService();
+var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+
+//DatabaseService db = null!;
+//IIntentService intentService = new DummyIntentService();
 var secrets = LoadSecrets("secrets.txt");
 
 string botToken = secrets.GetValueOrDefault("BOT_TOKEN") 
@@ -21,7 +24,7 @@ string botToken = secrets.GetValueOrDefault("BOT_TOKEN")
 string geminiApiKey = secrets.GetValueOrDefault("GEMINI_API_KEY") 
     ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") 
     ?? throw new Exception("Не найден GEMINI_API_KEY в secrets.txt");
-
+IIntentService intentService = new GeminiIntentService(httpClient, geminiApiKey);
 
 try
 {
