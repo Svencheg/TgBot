@@ -12,6 +12,16 @@ Console.WriteLine("1. Старт программы...");
 // Объявляем переменные снаружи try, чтобы их видели все функции ниже
 DatabaseService db = null!;
 IIntentService intentService = new DummyIntentService();
+var secrets = LoadSecrets("secrets.txt");
+
+string botToken = secrets.GetValueOrDefault("BOT_TOKEN") 
+    ?? Environment.GetEnvironmentVariable("BOT_TOKEN") 
+    ?? throw new Exception("Не найден BOT_TOKEN в secrets.txt");
+
+string geminiApiKey = secrets.GetValueOrDefault("GEMINI_API_KEY") 
+    ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") 
+    ?? throw new Exception("Не найден GEMINI_API_KEY в secrets.txt");
+
 
 try
 {
@@ -20,7 +30,7 @@ try
 
     Console.WriteLine("3. Инициализация бота...");
     // ВСТАВЬТЕ СЮДА ВАШ ТОКЕН ОТ @BotFather
-    var botClient = new TelegramBotClient(Environment.GetEnvironmentVariable("BOT_TOKEN"));
+    var botClient = new TelegramBotClient(botToken);
 
     var reminderWorker = new ReminderWorker(botClient, db);
 
@@ -187,3 +197,21 @@ Task HandlePollingErrorAsync(ITelegramBotClient bot, Exception exception, Cancel
     Console.WriteLine($"[Ошибка Telegram]: {exception.Message}");
     return Task.CompletedTask;
 }
+
+static Dictionary<string, string> LoadSecrets(string path)
+{
+    var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    if (!File.Exists(path)) return dict;
+
+    foreach (var line in File.ReadAllLines(path))
+    {
+        var trimmed = line.Trim();
+        if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#')) continue;
+
+        var parts = trimmed.Split('=', 2);
+        if (parts.Length == 2)
+            dict[parts[0].Trim()] = parts[1].Trim();
+    }
+    return dict;
+}
+
