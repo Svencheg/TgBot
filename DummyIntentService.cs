@@ -7,7 +7,7 @@ public class DummyIntentService : IIntentService
     public Task<IntentResult> AnalyzeMessageAsync(
         string userMessage, 
         List<(string Role, string Message)> context,
-        int userOffsetMinutes)
+        int userOffsetMinutes, CancellationToken cancellationToken = default)
     {
         var text = userMessage.Trim();
 
@@ -87,9 +87,16 @@ public class DummyIntentService : IIntentService
         var match = Regex.Match(text, @"^(\d+)\s*(м|мин|ч|час)\s+(.+)$", RegexOptions.IgnoreCase);
         if (match.Success)
         {
-            int amount = int.Parse(match.Groups[1].Value);
+            if (!int.TryParse(match.Groups[1].Value, out var amount) || amount is <= 0 or > 525600 ||
+                match.Groups[2].Value.StartsWith("ч") && amount > 8760)
+                return Task.FromResult(new IntentResult(UserIntent.Help, null, null, null,
+                    "Укажи срок от 1 минуты до 1 года."));
+
             string unit = match.Groups[2].Value.ToLower();
             string taskText = match.Groups[3].Value.Trim();
+            if (taskText.Length is 0 or > 1000)
+                return Task.FromResult(new IntentResult(UserIntent.Help, null, null, null,
+                    "Укажи текст напоминания длиной до 1000 символов."));
 
             DateTime remindAtUtc = unit.StartsWith("ч") 
                 ? DateTime.UtcNow.AddHours(amount) 

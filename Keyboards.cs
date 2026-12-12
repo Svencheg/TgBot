@@ -7,9 +7,14 @@ public static class Keyboards
     // 1. Постоянная нижняя клавиатура для быстрых вызовов
     public static ReplyKeyboardMarkup MainMenu => new(new[]
     {
-        new KeyboardButton[] { "📋 Список задач", "🕒 Настроить время" }
+        new KeyboardButton[] { "🖨 Принтер", "📷 Фото печати", "📋 Список задач" },
+        new KeyboardButton[] { "📂 Файлы принтера", "📤 Загрузить G-code" },
+        new KeyboardButton[] { "⏸ Пауза", "▶ Продолжить", "Отменить печать" },
+        new KeyboardButton[] { "Добавить напоминание", "🕒 Настроить время" },
+        new KeyboardButton[] { "Очистить диалог", "Помощь" }
     })
     {
+        IsPersistent = true,
         ResizeKeyboard = true // Делает кнопки компактными по высоте, а не на пол-экрана
     };
 

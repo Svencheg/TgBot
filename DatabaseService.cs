@@ -19,29 +19,29 @@ public class UserSettings
     public int UtcOffsetMinutes { get; set; } = 0; // По умолчанию UTC+0, пока пользователь не задаст своё время
 }
 
-public class DatabaseService
+public sealed class DatabaseService : IDisposable
 {
-    private readonly string _dbPath;
+    private readonly LiteDatabase _db;
 
     public DatabaseService(string dbPath = "tasks.db")
     {
-        _dbPath = $"Filename={dbPath};Connection=shared";
+        _db = new LiteDatabase(new ConnectionString { Filename = dbPath, Connection = ConnectionType.Direct });
     }
+
+    public void Dispose() => _db.Dispose();
 
     // --- НАСТРОЙКИ ЧАСОВОГО ПОЯСА ---
 
     public int GetUserOffsetMinutes(long chatId)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var settings = db.GetCollection<UserSettings>("user_settings");
+        var settings = _db.GetCollection<UserSettings>("user_settings");
         var user = settings.FindById(chatId);
         return user?.UtcOffsetMinutes ?? 0;
     }
 
     public void SetUserOffsetMinutes(long chatId, int offsetMinutes)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var settings = db.GetCollection<UserSettings>("user_settings");
+        var settings = _db.GetCollection<UserSettings>("user_settings");
         settings.Upsert(new UserSettings
         {
             ChatId = chatId,
@@ -53,8 +53,7 @@ public class DatabaseService
 
     public void AddTask(long chatId, string text, DateTime remindAtUtc)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var tasks = db.GetCollection<TaskItem>("tasks");
+        var tasks = _db.GetCollection<TaskItem>("tasks");
 
         tasks.Insert(new TaskItem
         {
@@ -67,8 +66,7 @@ public class DatabaseService
 
     public List<TaskItem> GetActiveTasks(long chatId)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var tasks = db.GetCollection<TaskItem>("tasks");
+        var tasks = _db.GetCollection<TaskItem>("tasks");
 
         return tasks
             .Find(t => t.ChatId == chatId && !t.IsCompleted)
@@ -78,56 +76,48 @@ public class DatabaseService
 
     public List<TaskItem> GetDueTasks()
     {
-        using var db = new LiteDatabase(_dbPath);
-        var tasks = db.GetCollection<TaskItem>("tasks");
+        var tasks = _db.GetCollection<TaskItem>("tasks");
 
-        // Сравниваем строго с мировым временем UtcNow
+        var now = DateTime.UtcNow;
         return tasks
-            .Find(t => !t.IsCompleted && t.RemindAt <= DateTime.UtcNow)
+            .Find(t => !t.IsCompleted && t.RemindAt <= now)
             .ToList();
     }
 
-    public void MarkTaskCompleted(int taskId)
+    public bool MarkTaskCompleted(long chatId, int taskId)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var tasks = db.GetCollection<TaskItem>("tasks");
-
+        var tasks = _db.GetCollection<TaskItem>("tasks");
         var task = tasks.FindById(taskId);
-        if (task != null)
-        {
-            task.IsCompleted = true;
-            tasks.Update(task);
-        }
+        if (task == null || task.ChatId != chatId) return false;
+        task.IsCompleted = true;
+        return tasks.Update(task);
     }
 
-      public void DeleteTask(int taskId)
+    public bool DeleteTask(long chatId, int taskId)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var tasks = db.GetCollection<TaskItem>("tasks");
-        tasks.Delete(taskId);
-    }
-
-    public void SnoozeTask(int taskId, int addMinutes)
-    {
-        using var db = new LiteDatabase(_dbPath);
-        var tasks = db.GetCollection<TaskItem>("tasks");
-
+        var tasks = _db.GetCollection<TaskItem>("tasks");
         var task = tasks.FindById(taskId);
-        if (task != null)
-        {
-            task.RemindAt = DateTime.UtcNow.AddMinutes(addMinutes);
-            task.IsCompleted = false; // Снова делаем задачу активной!
-            tasks.Update(task);
-        }
+        return task != null && task.ChatId == chatId && tasks.Delete(taskId);
     }
 
+    public bool SnoozeTask(long chatId, int taskId, int addMinutes)
+    {
+        var tasks = _db.GetCollection<TaskItem>("tasks");
+        var task = tasks.FindById(taskId);
+        if (task == null || task.ChatId != chatId || addMinutes is not (15 or 60)) return false;
+        task.RemindAt = DateTime.UtcNow.AddMinutes(addMinutes);
+        task.IsCompleted = false;
+        return tasks.Update(task);
+    }
 
     // --- МЕТОДЫ ДЛЯ КОНТЕКСТА ДИАЛОГА ---
 
+    public void ClearChatHistory(long chatId) =>
+        _db.GetCollection<ChatHistoryItem>("chat_history").DeleteMany(h => h.ChatId == chatId);
+
     public void AddChatMessage(long chatId, string role, string message)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var history = db.GetCollection<ChatHistoryItem>("chat_history");
+        var history = _db.GetCollection<ChatHistoryItem>("chat_history");
 
         history.Insert(new ChatHistoryItem
         {
@@ -140,8 +130,7 @@ public class DatabaseService
 
     public List<(string Role, string Message)> GetRecentContext(long chatId, int limit = 10)
     {
-        using var db = new LiteDatabase(_dbPath);
-        var history = db.GetCollection<ChatHistoryItem>("chat_history");
+        var history = _db.GetCollection<ChatHistoryItem>("chat_history");
 
         return history
             .Find(h => h.ChatId == chatId)

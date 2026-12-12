@@ -14,6 +14,7 @@ public class GeminiIntentService : IIntentService
 
     private const string BaseUrl = "https://generativelanguage.googleapis.com/v1beta";
     private List<string>? _availableModels;
+    private DateTime _modelsCheckedAt;
     private readonly SemaphoreSlim _modelsLock = new(1, 1);
 
     // Предпочтительный порядок моделей (будут пробоваться первыми, если доступны)
@@ -37,15 +38,15 @@ public class GeminiIntentService : IIntentService
     public async Task<IntentResult> AnalyzeMessageAsync(
         string userMessage,
         List<(string Role, string Message)> context,
-        int userOffsetMinutes)
+        int userOffsetMinutes, CancellationToken cancellationToken = default)
     {
         // 1. Быстрый локальный перехват
-        var fastResult = await _fastFallback.AnalyzeMessageAsync(userMessage, context, userOffsetMinutes);
+        var fastResult = await _fastFallback.AnalyzeMessageAsync(userMessage, context, userOffsetMinutes, cancellationToken);
         if (fastResult.Intent != UserIntent.Chat)
             return fastResult;
 
         // 2. Получаем (или берём из кэша) список моделей
-        var models = await GetAvailableModelsAsync();
+        var models = await GetAvailableModelsAsync(cancellationToken);
         if (models.Count == 0)
         {
             Console.WriteLine("[Gemini] Не удалось получить список моделей");
@@ -58,6 +59,13 @@ public class GeminiIntentService : IIntentService
             $"Ты умный ассистент-планировщик в Telegram.\n" +
             $"Текущее локальное время пользователя: {userLocalNow:yyyy-MM-dd HH:mm} (день недели: {userLocalNow.DayOfWeek}).\n" +
             $"Смещение часового пояса пользователя от UTC: {userOffsetMinutes} минут.\n\n" +
+            "Выбирай действие только по последнему сообщению пользователя. История нужна для контекста. " +
+            "Для вопроса о состоянии, температуре или ходе печати выбери PrinterStatus. Только для прямой просьбы сейчас поставить печать на паузу, продолжить или отменить — PausePrint, ResumePrint или CancelPrint. " +
+            "Вопрос о том, как это сделать, отрицание, цитата, гипотеза или обсуждение команды не являются просьбой её выполнить. При сомнении выбери Chat и уточни. " +
+            "Если просят снимок камеры печати, выбери PrinterPhoto. Для выбора файла или запуска новой печати выбери PrintFiles: пользователь сам выбирает и подтверждает файл. Для загрузки файла выбери UploadHelp. " +
+            "Для очистки диалога выбери ResetChat. Если просят добавить напоминание без деталей — ReminderHelp, настроить время без указанного времени — TimeHelp. " +
+            "Для завершения, удаления, переноса напоминания на 15 или 60 минут выбери CompleteTask, DeleteTask, Snooze15, Snooze60. В taskText скопируй название задачи из запроса пользователя. При неизвестной длительности уточни. " +
+            "Не сообщай об успехе действий: результат сообщит бот.\\n" +
             $"Твоя задача — понять намерение пользователя и вернуть строго JSON:\n" +
             $"- Если пользователь просит о чем-то напомнить или создать задачу: intent = 'CreateTask', taskText = суть задачи, remindAtLocal = точное локальное время срабатывания в формате 'yyyy-MM-ddTHH:mm:ss'. Если дата не указана, но время сегодня уже прошло — ставь на завтра.\n" +
             $"- Если просит показать список задач/напоминаний: intent = 'ListTasks'.\n" +
@@ -97,7 +105,7 @@ public class GeminiIntentService : IIntentService
                         intent = new
                         {
                             type = "STRING",
-                            @enum = new[] { "CreateTask", "ListTasks", "SetTimeZone", "Chat", "Help" }
+                            @enum = Enum.GetNames<UserIntent>()
                         },
                         taskText = new { type = "STRING", nullable = true },
                         remindAtLocal = new { type = "STRING", nullable = true },
@@ -109,19 +117,14 @@ public class GeminiIntentService : IIntentService
             }
         };
 
-        // 3. Пробуем модели по порядку предпочтения
-        // Если есть свежая рабочая модель — пробуем её первой
-        if (_lastWorkingModel != null && (DateTime.UtcNow - _lastModelCheck) < TimeSpan.FromMinutes(30))
+        var recent = _lastWorkingModel;
+        var candidates = recent != null && models.Contains(recent) &&
+            (DateTime.UtcNow - _lastModelCheck) < TimeSpan.FromMinutes(30)
+            ? new[] { recent }.Concat(models.Where(m => m != recent))
+            : models;
+        foreach (var model in candidates.Take(3))
         {
-            var quick = await TryGenerateWithModelAsync(_lastWorkingModel, requestBody, userOffsetMinutes);
-            if (quick != null)
-                return quick;
-        }
-        
-        // Иначе (или если сломалась) — перебираем как раньше
-        foreach (var model in models)
-        {
-            var result = await TryGenerateWithModelAsync(model, requestBody, userOffsetMinutes);
+            var result = await TryGenerateWithModelAsync(model, requestBody, userOffsetMinutes, cancellationToken);
             if (result != null)
             {
                 _lastWorkingModel = model;
@@ -133,31 +136,30 @@ public class GeminiIntentService : IIntentService
         return FallbackMessage("Все доступные модели ИИ сейчас недоступны. Попробуй позже или используй формат `15м Текст`.");
     }
 
-    private async Task<List<string>> GetAvailableModelsAsync()
+    private async Task<List<string>> GetAvailableModelsAsync(CancellationToken cancellationToken)
     {
-        if (_availableModels != null)
+        if (_availableModels != null && DateTime.UtcNow - _modelsCheckedAt < TimeSpan.FromMinutes(15))
             return _availableModels;
 
-        await _modelsLock.WaitAsync();
+        await _modelsLock.WaitAsync(cancellationToken);
         try
         {
-            if (_availableModels != null)
+            if (_availableModels != null && DateTime.UtcNow - _modelsCheckedAt < TimeSpan.FromMinutes(15))
                 return _availableModels;
 
             try
             {
-                var url = $"{BaseUrl}/models?key={_apiKey}&pageSize=100";
-                var response = await _httpClient.GetAsync(url);
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/models?pageSize=100");
+                request.Headers.Add("x-goog-api-key", _apiKey);
+                using var response = await _httpClient.SendAsync(request, cancellationToken);
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    var err = await response.Content.ReadAsStringAsync();
-                    Console.WriteLine($"[Gemini Models Error] {response.StatusCode}: {err}");
-                    _availableModels = new List<string>();
-                    return _availableModels;
+                    Console.Error.WriteLine($"[Gemini] Models HTTP {(int)response.StatusCode}");
+                    return [];
                 }
 
-                using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+                using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
                 var models = new List<string>();
 
                 if (doc.RootElement.TryGetProperty("models", out var modelsArray))
@@ -206,15 +208,18 @@ public class GeminiIntentService : IIntentService
                 if (ordered.Count == 0)
                     ordered = models.Take(5).ToList();
 
-                _availableModels = ordered;
-                Console.WriteLine($"[Gemini] Найдено моделей: {string.Join(", ", _availableModels)}");
-                return _availableModels;
+                if (ordered.Count != 0)
+                {
+                    _modelsCheckedAt = DateTime.UtcNow;
+                    _availableModels = ordered;
+                }
+                return ordered;
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Gemini Models Exception] {ex.Message}");
-                _availableModels = new List<string>();
-                return _availableModels;
+                Console.Error.WriteLine($"[Gemini] Models: {ex.GetType().Name}");
+                return [];
             }
         }
         finally
@@ -223,7 +228,7 @@ public class GeminiIntentService : IIntentService
         }
     }
 
-    private async Task<IntentResult?> TryGenerateWithModelAsync(string model, object requestBody, int userOffsetMinutes)
+    private async Task<IntentResult?> TryGenerateWithModelAsync(string model, object requestBody, int userOffsetMinutes, CancellationToken cancellationToken)
     {
         const int maxRetries = 2;
 
@@ -231,8 +236,10 @@ public class GeminiIntentService : IIntentService
         {
             try
             {
-                var url = $"{BaseUrl}/models/{model}:generateContent?key={_apiKey}";
-                var response = await _httpClient.PostAsJsonAsync(url, requestBody);
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    $"{BaseUrl}/models/{Uri.EscapeDataString(model)}:generateContent") { Content = JsonContent.Create(requestBody) };
+                request.Headers.Add("x-goog-api-key", _apiKey);
+                using var response = await _httpClient.SendAsync(request, cancellationToken);
 
                 if (response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable ||
                     response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
@@ -240,7 +247,7 @@ public class GeminiIntentService : IIntentService
                     Console.WriteLine($"[Gemini] {model} → {response.StatusCode} (попытка {attempt}/{maxRetries})");
                     if (attempt < maxRetries)
                     {
-                        await Task.Delay(1500 * attempt);
+                        await Task.Delay(1500 * attempt, cancellationToken);
                         continue;
                     }
                     return null; // переходим к следующей модели
@@ -248,12 +255,11 @@ public class GeminiIntentService : IIntentService
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    var err = await response.Content.ReadAsStringAsync();
-                    Console.WriteLine($"[Gemini] {model} → {response.StatusCode}: {err}");
+                    Console.Error.WriteLine($"[Gemini] Generate HTTP {(int)response.StatusCode}");
                     return null;
                 }
 
-                using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+                using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
 
                 if (!doc.RootElement.TryGetProperty("candidates", out var candidates) ||
                     candidates.GetArrayLength() == 0)
@@ -278,7 +284,7 @@ public class GeminiIntentService : IIntentService
 
                 if (parsed == null) return null;
 
-                var intentEnum = Enum.TryParse<UserIntent>(parsed.Intent, true, out var res)
+                var intentEnum = Enum.GetNames<UserIntent>().Contains(parsed.Intent) && Enum.TryParse<UserIntent>(parsed.Intent, out var res)
                     ? res
                     : UserIntent.Chat;
 
@@ -297,9 +303,10 @@ public class GeminiIntentService : IIntentService
                     parsed.ReplyMessage ?? "Готово."
                 );
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Gemini Exception] {model}: {ex.Message}");
+                Console.Error.WriteLine($"[Gemini] Generate: {ex.GetType().Name}");
                 if (attempt == maxRetries) return null;
             }
         }

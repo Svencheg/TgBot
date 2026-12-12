@@ -1,8 +1,7 @@
-cat << 'EOF' > .gitignore
 bin/
 obj/
 *.db
+*-log.db
 *.user
 .vs/
-EOF
 secrets.txt

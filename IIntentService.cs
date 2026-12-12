@@ -6,7 +6,9 @@ public enum UserIntent
     ListTasks,
     SetTimeZone, // Новое намерение: настройка часового пояса
     Chat,
-    Help
+    Help,
+    PrinterPhoto, PrintFiles, UploadHelp, PrinterStatus, PausePrint, ResumePrint, CancelPrint, ResetChat,
+    ReminderHelp, TimeHelp, CompleteTask, DeleteTask, Snooze15, Snooze60
 }
 
 public record IntentResult(
@@ -22,6 +24,7 @@ public interface IIntentService
     Task<IntentResult> AnalyzeMessageAsync(
         string userMessage, 
         List<(string Role, string Message)> context,
-        int userOffsetMinutes
+        int userOffsetMinutes,
+        CancellationToken cancellationToken = default
     );
 }

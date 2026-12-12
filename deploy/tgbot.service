@@ -1,0 +1,17 @@
+[Unit]
+Description=TgBot for Klipper and local chat
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USER
+WorkingDirectory=/absolute/path/to/TgBot
+ExecStart=/absolute/path/to/dotnet /absolute/path/to/TgBot/publish/MyTgBot.dll
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
