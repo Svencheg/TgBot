@@ -8,7 +8,7 @@ public enum UserIntent
     Chat,
     Help,
     PrinterPhoto, PrintFiles, UploadHelp, PrinterStatus, PausePrint, ResumePrint, CancelPrint, ResetChat,
-    ReminderHelp, TimeHelp, CompleteTask, DeleteTask, Snooze15, Snooze60
+    ReminderHelp, TimeHelp, CompleteTask, DeleteTask, Snooze15, Snooze60, LightOn, LightOff, LightStatus, LightBrightness
 }
 
 public record IntentResult(

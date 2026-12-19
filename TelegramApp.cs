@@ -8,8 +8,11 @@ namespace MyTgBot;
 
 internal sealed class TelegramApp(
     IReadOnlySet<long> allowedUsers, DatabaseService db, PrinterControls? printer,
-    LocalChatService? local, IIntentService? gemini, VoiceTranscriptionService? voice = null, HttpClient? cameraHttp = null)
+    LocalChatService? local, IIntentService? gemini, VoiceTranscriptionService? voice = null, HttpClient? cameraHttp = null, IIntentService? ollama = null, PcControl? pc = null, PrinterLight? lamp = null)
 {
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, bool> _talk = new();
+    private readonly SemaphoreSlim _wakeLock = new(1, 1);
+    private DateTime _wakeAfter;
     private readonly PrinterFileMenu _files = new(printer);
     private readonly DummyIntentService _offline = new();
 
@@ -21,6 +24,24 @@ internal sealed class TelegramApp(
             if (callback.Message is not { } cm || cm.Chat.Type != ChatType.Private ||
                 !allowedUsers.Contains(callback.From.Id) || cm.Chat.Id != callback.From.Id ||
                 callback.Data is not { } data) return;
+
+            if (data.StartsWith("lamp:", StringComparison.Ordinal))
+            {
+                string? selected = data switch {
+                    "lamp:on" => "/light_on", "lamp:off" => "/light_off",
+                    "lamp:25" => "/brightness 25", "lamp:50" => "/brightness 50",
+                    "lamp:75" => "/brightness 75", "lamp:100" => "/brightness 100",
+                    "lamp:status" => "/light", _ => null };
+                if(selected != null) await HandleTextAsync(bot, cm.Chat.Id, callback.From.Id, selected, false, token);
+                return;
+            }
+
+            if(data.StartsWith("power:", StringComparison.Ordinal))
+            {
+                if(pc?.IsOwner(callback.From.Id)==true)
+                    await pc.Callback(bot, cm.Id, data, token);
+                return;
+            }
 
             if (System.Text.RegularExpressions.Regex.IsMatch(data, @"^cancel:[A-F0-9]{8}$"))
             {
@@ -49,6 +70,50 @@ internal sealed class TelegramApp(
 
         if (update.Message is not { From: { } sender } msg || msg.Chat.Type != ChatType.Private ||
             sender.IsBot || msg.Chat.Id != sender.Id) return;
+
+        if (msg.Text?.Trim() is "/status" or "/shutdown_pc" or "/shutdown_server")
+        {
+            if (pc?.IsOwner(sender.Id)!=true || !allowedUsers.Contains(sender.Id) || msg.ForwardOrigin != null ||
+                msg.Date < DateTime.UtcNow.AddMinutes(-2)) return;
+            if(msg.Text.Trim()=="/status")
+                await SendAsync(bot, sender.Id, pc.Status(), null, token);
+            else await pc.Request(bot, msg.Text.Trim()=="/shutdown_pc" ? "pc" : "server", token);
+            return;
+        }
+
+        if (msg.Text?.Trim() == "/wake")
+        {
+            if (allowedUsers.Count != 1 || !allowedUsers.Contains(sender.Id) ||
+                msg.ForwardOrigin != null || msg.Date < DateTime.UtcNow.AddMinutes(-2)) return;
+            if (!_wakeLock.Wait(0)) return;
+            try
+            {
+                if (DateTime.UtcNow < _wakeAfter) return;
+                _wakeAfter = DateTime.UtcNow.AddSeconds(15);
+                string reply;
+                try
+                {
+                    var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        ".local", "bin", "wake-svenpc");
+                    using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
+                        { UseShellExecute = false })!;
+                    using var timer = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timer.CancelAfter(TimeSpan.FromSeconds(8));
+                    try { await proc.WaitForExitAsync(timer.Token); }
+                    catch (OperationCanceledException) { if (!proc.HasExited) proc.Kill(); throw; }
+                    reply = proc.ExitCode == 0
+                        ? "Отправил команду включения ПК. Дождись загрузки Windows. Включение пока не подтверждено."
+                        : "Не удалось отправить команду. Проверь кабель и питание сетевой карты ПК.";
+                }
+                catch (Exception) when (!token.IsCancellationRequested)
+                {
+                    reply = "Ошибка запуска Wake-on-LAN на ноутбуке.";
+                }
+                await SendAsync(bot, msg.Chat.Id, reply, null, token);
+            }
+            finally { _wakeLock.Release(); }
+            return;
+        }
 
         if (msg.Document is { } document && allowedUsers.Contains(sender.Id))
         {
@@ -105,6 +170,14 @@ internal sealed class TelegramApp(
         ReplyMarkup? markup = null;
         switch (command)
         {
+            case "/light": case "/light_on": case "/light_off": case "/brightness":
+                answer = lamp==null ? "Свет не настроен." : await lamp.Command(command, argument, token);
+                markup = new InlineKeyboardMarkup(new[] {
+                    new[] { InlineKeyboardButton.WithCallbackData("Включить","lamp:on"), InlineKeyboardButton.WithCallbackData("Выключить","lamp:off") },
+                    new[] {25,50,75,100}.Select(p=>InlineKeyboardButton.WithCallbackData(p+"%","lamp:"+p)).ToArray(),
+                    new[] { InlineKeyboardButton.WithCallbackData("Обновить","lamp:status") }
+                });
+                break;
             case "/photo":
                 var address = Environment.GetEnvironmentVariable("PRINTER_SNAPSHOT_URL");
                 if (cameraHttp == null || string.IsNullOrWhiteSpace(address))
@@ -114,16 +187,15 @@ internal sealed class TelegramApp(
                 }
                 try
                 {
-                    using var response = await cameraHttp.GetAsync(address, token);
-                    response.EnsureSuccessStatusCode();
-                    var bytes = await response.Content.ReadAsByteArrayAsync(token);
+                    Task<byte[]> Capture() => cameraHttp.GetByteArrayAsync(address,token);
+                    (byte[] bytes,string? note) = lamp==null ? (await Capture(),null) : await lamp.Snapshot(Capture,token);
                     if (bytes.Length < 4 || bytes[0] != 0xff || bytes[1] != 0xd8)
                     {
                         answer = "Камера не вернула JPEG-снимок.";
                         break;
                     }
                     using var frame = new MemoryStream(bytes, writable: false);
-                    await bot.SendPhoto(chatId, InputFile.FromStream(frame, "print.jpg"),
+                    await bot.SendPhoto(chatId, InputFile.FromStream(frame, "print.jpg"), caption:note,
                         replyMarkup: Keyboards.MainMenu, cancellationToken: token);
                     return;
                 }
@@ -152,6 +224,15 @@ internal sealed class TelegramApp(
                 }
                 catch (MoonrakerException ex) { answer = ex.Message; }
                 break;
+            case "/talk":
+                if (ollama == null) { answer = "Ollama не настроена."; break; }
+                _talk[chatId] = true;
+                answer = "Режим Ollama включён. Модель загрузится при первом вопросе. Для выхода — /stop.";
+                break;
+            case "/stop":
+                _talk.TryRemove(chatId, out _);
+                answer = "Режим Ollama выключен. Обычные команды доступны.";
+                break;
             case "/ask":
                 answer = local == null ? "Локальная модель не настроена." :
                     string.IsNullOrWhiteSpace(argument) ? "Напиши /ask и вопрос." :
@@ -163,7 +244,7 @@ internal sealed class TelegramApp(
                 answer = "История диалога очищена.";
                 break;
             case "/start": case "/help":
-                answer = "Выбери действие на клавиатуре. Чтобы поговорить, просто напиши сообщение.";
+                answer = "/wake — включить ПК\n/status — Windows и Codex\n/shutdown_pc — выключить ПК\n/shutdown_server — выключить ноутбук и бота\n/talk — общение с Ollama\n/stop — выйти из режима Ollama\n/reset — очистить историю\n/printer — статус принтера\n/light — свет над принтером\n/brightness 75 — яркость\n/photo — снимок с подсветкой\n/files — файлы\n/list — напоминания";
                 break;
             case "/time_hint":
                 answer = "Введи своё текущее время, например 14:30.";
@@ -195,17 +276,24 @@ internal sealed class TelegramApp(
                     answer = "Формат: /time ЧЧ:ММ. Укажи своё текущее время.";
                     break;
                 }
-                if (result.Intent == UserIntent.Chat && local != null)
+                var useOllama = _talk.ContainsKey(chatId) && ollama != null;
+                if (!useOllama && result.Intent == UserIntent.Chat && local != null)
                 {
                     answer = await LocalReplyAsync(chatId, text, token);
                     break;
                 }
-                if (result.Intent == UserIntent.Chat && gemini != null)
+                if (result.Intent == UserIntent.Chat && (useOllama || gemini != null))
                 {
                     var history = db.GetRecentContext(chatId, 10);
                     using var cloudDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    cloudDeadline.CancelAfter(TimeSpan.FromSeconds(25));
-                    try { result = await gemini.AnalyzeMessageAsync(text, history, offset, cloudDeadline.Token); }
+                    cloudDeadline.CancelAfter(TimeSpan.FromSeconds(useOllama ? 90 : 25));
+                    try { result = await (useOllama ? ollama! : gemini!).AnalyzeMessageAsync(text, history, offset, cloudDeadline.Token); }
+                    catch (Exception ex) when (useOllama && !token.IsCancellationRequested)
+                    {
+                        Console.Error.WriteLine("Ollama: " + ex.GetType().Name);
+                        answer = "Нет корректного ответа Ollama. Проверь ПК и модель. Команды не выполнялись.";
+                        break;
+                    }
                     catch (OperationCanceledException) when (!token.IsCancellationRequested)
                     {
                         answer = "Gemini не ответил вовремя. Напоминания по формату «15м Текст» доступны без него.";
@@ -213,6 +301,10 @@ internal sealed class TelegramApp(
                     }
                     var action = result.Intent switch
                     {
+                        UserIntent.LightOn when useOllama => "/light_on",
+                        UserIntent.LightOff when useOllama => "/light_off",
+                        UserIntent.LightStatus when useOllama => "/light",
+                        UserIntent.LightBrightness when useOllama => "/brightness " + result.TaskText,
                         UserIntent.PrinterPhoto => "/photo", UserIntent.PrintFiles => "/files", UserIntent.UploadHelp => "/upload",
                         UserIntent.PrinterStatus => "/printer", UserIntent.PausePrint => "/pause",
                         UserIntent.ResumePrint => "/resume", UserIntent.CancelPrint => "/cancel",

@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace MyTgBot;
 
-public sealed class LocalChatService
+public sealed class LocalChatService : IIntentService
 {
     private const int MaxChats = 32;
     private const int MaxMessages = 12;
@@ -44,6 +44,31 @@ public sealed class LocalChatService
         _model = model.Trim();
         if (!string.IsNullOrWhiteSpace(apiKey))
             _authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+    }
+
+    public async Task<IntentResult> AnalyzeMessageAsync(string userMessage,
+        List<(string Role, string Message)> context, int userOffsetMinutes, CancellationToken cancellationToken = default)
+    {
+        if (userMessage.Length > MaxInputLength) throw new LocalChatException("Слишком длинное сообщение.");
+        var messages = new List<ChatMessage> { new("system", GeminiIntentService.IntentPrompt(userOffsetMinutes)
+            + " Свет над принтером: LightStatus — проверить состояние, LightOn и LightOff — включить и выключить только по прямой просьбе. LightBrightness — выставить яркость, поле taskText должно содержать только число процентов 1–100, половина это 50. Если действие отрицают или обсуждают, выбери Chat. Верни только объект JSON с полями intent, taskText, remindAtLocal, newOffsetMinutes, replyMessage. Неиспользуемые поля пропусти. Ответ пользователю на русском.") };
+        foreach (var (role, value) in context.TakeLast(4))
+            messages.Add(new(role == "assistant" ? "assistant" : "user", value[..Math.Min(value.Length, 500)]));
+        messages.Add(new("user", userMessage));
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(_endpoint, "/api/chat"))
+        {
+            Content = JsonContent.Create(new { model = _model, messages, stream = false, think = false, options = new { temperature = 0.1, num_predict = 400 },
+                format = new { type = "object", properties = new { intent = new { type = "string", @enum = Enum.GetNames<UserIntent>() }, replyMessage = new { type = "string" }, taskText = new { type = "string" }, remindAtLocal = new { type = "string" }, newOffsetMinutes = new { type = "integer" } }, required = new[] { "intent", "replyMessage" } } })
+        };
+        request.Headers.Authorization = _authorization;
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        using var payload = await ReadResponseAsync(response.Content, cancellationToken);
+        var json = payload.RootElement.GetProperty("message").GetProperty("content").GetString();
+        using var obj = JsonDocument.Parse(json ?? "");
+        if (!Enum.GetNames<UserIntent>().Contains(obj.RootElement.GetProperty("intent").GetString()))
+            throw new JsonException();
+        return GeminiIntentService.ParseIntent(json!, userOffsetMinutes) ?? throw new JsonException();
     }
 
     public async Task<string> ReplyAsync(long chatId, string text, CancellationToken cancellationToken = default)

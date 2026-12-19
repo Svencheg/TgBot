@@ -165,6 +165,50 @@ internal static class BotSelfTest
             Is(moonFake.Requests.Count > before && moonFake.Requests.Skip(before).All(r => r.Method == "GET"),
                 "Gemini status intent reads printer through the button handler");
             testIntent = "Chat";
+            var pc = new PcControl(10);
+            Is(pc.IsOwner(10) && !pc.IsOwner(20) && pc.Prepare("pc")==null, "offline PC cannot queue shutdown");
+            pc.Tick("one",true);
+            var first=pc.Prepare("pc")!;
+            Is(!pc.Confirm("server",first) && !pc.Confirm("pc","invalid"), "different device and invalid confirmation rejected");
+            pc.Tick("two",false);
+            Is(!pc.Confirm("pc",first), "stale session rejected");
+            var second=pc.Prepare("server")!;
+            Is(pc.Confirm("server",second) && !pc.Confirm("server",second), "server confirmation single use");
+            var third=pc.Prepare("pc")!;
+            Is(pc.Confirm("pc",third) && !pc.Confirm("pc",third), "PC confirmation single use");
+            var ollamaFake = new FakeHttp((_,_)=>Task.FromResult(Json(JsonSerializer.Serialize(new {
+                message = new { content = JsonSerializer.Serialize(new {intent="PrinterStatus",replyMessage="Статус"}) }
+            }))));
+            using var ollamaHttp = new HttpClient(ollamaFake);
+            var testLocal = new LocalChatService(ollamaHttp,"http://mock-model.local/v1","test");
+            var talkApp = new TelegramApp(new HashSet<long>{10},db,controls,null,null,ollama:testLocal,pc:pc);
+            await talkApp.HandleAsync(bot,Message(10,"/talk"),default);
+            before=moonFake.Requests.Count;
+            await talkApp.HandleAsync(bot,Message(10,"Как поживает принтер?"),default);
+            Is(ollamaFake.Requests.Count==1 && ollamaFake.Requests[0].Path=="/api/chat" && moonFake.Requests.Count>before, "talk uses local JSON action");
+            await talkApp.HandleAsync(bot,Message(10,"/stop"),default);
+            await talkApp.HandleAsync(bot,Message(10,"Как поживает принтер?"),default);
+            Is(ollamaFake.Requests.Count==1,"stop disconnects Ollama");
+            var lightPath = Path.Combine(temp, "light.json");
+            File.WriteAllText(lightPath, JsonSerializer.Serialize(new {entity="light.desk", token="test"}));
+            bool lightOn=false;
+            var fakeLight=new FakeHttp((r,_)=>{
+                if(r.Method==HttpMethod.Post) lightOn=r.RequestUri!.AbsolutePath.EndsWith("turn_on");
+                return Task.FromResult(Json(JsonSerializer.Serialize(new {state=lightOn?"on":"off", attributes=new {brightness=128}})));
+            });
+            using var lightHttp=new HttpClient(fakeLight);
+            var light=new PrinterLight(lightHttp,lightPath);
+            await light.Command("/brightness","101",default);
+            Is(fakeLight.Requests.Count==0,"invalid brightness rejected");
+            await light.Command("/brightness","50",default);
+            Is(lightOn && fakeLight.Requests[0].Body.Contains("brightness_pct") && fakeLight.Requests[0].Key=="Bearer test","brightness service");
+            await light.Snapshot(()=>Task.FromResult(new byte[]{1}),default);
+            Is(lightOn && fakeLight.Requests.Count(r=>r.Method=="POST")==1,"lit workspace unchanged");
+            lightOn=false;
+            try { await light.Snapshot(()=>throw new IOException(),default); } catch(IOException) {}
+            Is(!lightOn && fakeLight.Requests.Count(r=>r.Method=="POST")==3,"lamp restored after camera failure");
+            var snapshot=await light.Snapshot(()=>Task.FromResult(new byte[]{lightOn?(byte)1:(byte)0}),default);
+            Is(!lightOn && snapshot.Bytes[0]==1 && snapshot.Note==null,"temporary light for photo");
             if (includeVoice)
             {
                 var ffmpeg = Environment.GetEnvironmentVariable("STT_FFMPEG") ?? "ffmpeg";

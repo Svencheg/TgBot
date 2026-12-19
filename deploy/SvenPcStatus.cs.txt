@@ -1,0 +1,61 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Threading;
+
+internal static class SvenPcStatus {
+    static bool CodexRunning() {
+        foreach (Process p in Process.GetProcessesByName("ChatGPT")) {
+            using(p) try {
+                var path=p.MainModule.FileName;
+                if(path.IndexOf(@"\WindowsApps\OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)>=0 &&
+                    p.SessionId==Process.GetCurrentProcess().SessionId) return true;
+            } catch {}
+        }
+        return false;
+    }
+    static int Main(string[] args) {
+        bool test=args.Length==1 && args[0]=="--test";
+        bool first;
+        using(var mutex=new Mutex(true,"Local\\SvenPcStatus-v1",out first)) {
+            if(!first && !test) return 0;
+            string root=AppDomain.CurrentDomain.BaseDirectory;
+            string pin=File.ReadAllText(Path.Combine(root,"pin")).Trim();
+            string token=File.ReadAllText(Path.Combine(root,"token")).Trim();
+            byte[] data=new byte[49];
+            for(int i=0;i<32;i++)data[i]=Convert.ToByte(token.Substring(i*2,2),16);
+            Guid.NewGuid().ToByteArray().CopyTo(data,32);
+            for(;;) {
+                try {
+                    using(var tcp=new TcpClient()) {
+                        tcp.ReceiveTimeout=tcp.SendTimeout=8000;
+                        tcp.Connect("192.168.10.25",19443);
+                        using(var tls=new SslStream(tcp.GetStream(),false,(s,c,ch,e)=>{
+                            using(var hash=SHA256.Create())return c!=null && string.Equals(BitConverter.ToString(hash.ComputeHash(c.GetRawCertData())).Replace("-",""),pin,StringComparison.OrdinalIgnoreCase);
+                        })) {
+                            tls.AuthenticateAsClient("debianServer",null,SslProtocols.Tls12,false);
+                            data[48]=test?(byte)2:(CodexRunning()?(byte)1:(byte)0);
+                            tls.Write(data,0,data.Length);
+                            int result=tls.ReadByte();
+                            if(test) return result==2?0:3;
+                            if(result==1) {
+                                bool ok=false;
+                                try {
+                                    using(var p=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"shutdown.exe"),"/s /t 0"){UseShellExecute=false,CreateNoWindow=true})) {
+                                        ok=p.WaitForExit(3000)&&p.ExitCode==0;
+                                    }
+                                } catch {}
+                                tls.WriteByte(ok?(byte)1:(byte)0);
+                            }
+                        }
+                    }
+                } catch { if(test)return 2; }
+                Thread.Sleep(6000);
+            }
+        }
+    }
+}

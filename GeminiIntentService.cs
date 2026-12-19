@@ -53,27 +53,7 @@ public class GeminiIntentService : IIntentService
             return FallbackMessage("Не удалось связаться с ИИ. Попробуй формат `15м Текст`.");
         }
 
-        var userLocalNow = DateTime.UtcNow.AddMinutes(userOffsetMinutes);
-
-        string systemInstruction =
-            $"Ты умный ассистент-планировщик в Telegram.\n" +
-            $"Текущее локальное время пользователя: {userLocalNow:yyyy-MM-dd HH:mm} (день недели: {userLocalNow.DayOfWeek}).\n" +
-            $"Смещение часового пояса пользователя от UTC: {userOffsetMinutes} минут.\n\n" +
-            "Выбирай действие только по последнему сообщению пользователя. История нужна для контекста. " +
-            "Для вопроса о состоянии, температуре или ходе печати выбери PrinterStatus. Только для прямой просьбы сейчас поставить печать на паузу, продолжить или отменить — PausePrint, ResumePrint или CancelPrint. " +
-            "Вопрос о том, как это сделать, отрицание, цитата, гипотеза или обсуждение команды не являются просьбой её выполнить. При сомнении выбери Chat и уточни. " +
-            "Если просят снимок камеры печати, выбери PrinterPhoto. Для выбора файла или запуска новой печати выбери PrintFiles: пользователь сам выбирает и подтверждает файл. Для загрузки файла выбери UploadHelp. " +
-            "Для очистки диалога выбери ResetChat. Если просят добавить напоминание без деталей — ReminderHelp, настроить время без указанного времени — TimeHelp. " +
-            "Для завершения, удаления, переноса напоминания на 15 или 60 минут выбери CompleteTask, DeleteTask, Snooze15, Snooze60. В taskText скопируй название задачи из запроса пользователя. При неизвестной длительности уточни. " +
-            "Не сообщай об успехе действий: результат сообщит бот.\\n" +
-            $"Твоя задача — понять намерение пользователя и вернуть строго JSON:\n" +
-            $"- Если пользователь просит о чем-то напомнить или создать задачу: intent = 'CreateTask', taskText = суть задачи, remindAtLocal = точное локальное время срабатывания в формате 'yyyy-MM-ddTHH:mm:ss'. Если дата не указана, но время сегодня уже прошло — ставь на завтра.\n" +
-            $"- Если просит показать список задач/напоминаний: intent = 'ListTasks'.\n" +
-            $"- Если хочет сменить/настроить часовой пояс или говорит сколько у него сейчас времени (например 'у меня сейчас 15:20'): intent = 'SetTimeZone', newOffsetMinutes = вычисленное смещение от UTC ({DateTime.UtcNow:HH:mm} UTC), кратное 15 минутам.\n" +
-            $"- Если просит справку/помощь: intent = 'Help'.\n" +
-            $"- Если просто общается: intent = 'Chat'.\n" +
-            $"В поле replyMessage напиши дружелюбный, краткий ответ на русском языке (если создал задачу — подтверди текст и время).";
-
+        var systemInstruction = IntentPrompt(userOffsetMinutes);
         var contents = new List<object>();
         foreach (var (role, msg) in context)
         {
@@ -277,31 +257,7 @@ public class GeminiIntentService : IIntentService
                 if (string.IsNullOrWhiteSpace(jsonText))
                     return null;
 
-                var parsed = JsonSerializer.Deserialize<GeminiIntentDto>(jsonText, new JsonSerializerOptions
-                {
-                    PropertyNameCaseInsensitive = true
-                });
-
-                if (parsed == null) return null;
-
-                var intentEnum = Enum.GetNames<UserIntent>().Contains(parsed.Intent) && Enum.TryParse<UserIntent>(parsed.Intent, out var res)
-                    ? res
-                    : UserIntent.Chat;
-
-                DateTime? remindAtUtc = null;
-                if (intentEnum == UserIntent.CreateTask && DateTime.TryParse(parsed.RemindAtLocal, out var localDt))
-                {
-                    remindAtUtc = DateTime.SpecifyKind(localDt.AddMinutes(-userOffsetMinutes), DateTimeKind.Utc);
-                }
-
-                Console.WriteLine($"[Gemini] Успех на модели: {model}");
-                return new IntentResult(
-                    intentEnum,
-                    parsed.TaskText,
-                    remindAtUtc,
-                    parsed.NewOffsetMinutes,
-                    parsed.ReplyMessage ?? "Готово."
-                );
+                return ParseIntent(jsonText, userOffsetMinutes);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -324,4 +280,57 @@ public class GeminiIntentService : IIntentService
         [property: JsonPropertyName("newOffsetMinutes")] int? NewOffsetMinutes,
         [property: JsonPropertyName("replyMessage")] string? ReplyMessage
     );
+    internal static string IntentPrompt(int userOffsetMinutes)
+    {
+        var userLocalNow = DateTime.UtcNow.AddMinutes(userOffsetMinutes);
+
+        string systemInstruction =
+            $"Ты умный ассистент-планировщик в Telegram.\n" +
+            $"Текущее локальное время пользователя: {userLocalNow:yyyy-MM-dd HH:mm} (день недели: {userLocalNow.DayOfWeek}).\n" +
+            $"Смещение часового пояса пользователя от UTC: {userOffsetMinutes} минут.\n\n" +
+            "Выбирай действие только по последнему сообщению пользователя. История нужна для контекста. " +
+            "Для вопроса о состоянии, температуре или ходе печати выбери PrinterStatus. Только для прямой просьбы сейчас поставить печать на паузу, продолжить или отменить — PausePrint, ResumePrint или CancelPrint. " +
+            "Вопрос о том, как это сделать, отрицание, цитата, гипотеза или обсуждение команды не являются просьбой её выполнить. При сомнении выбери Chat и уточни. " +
+            "Если просят снимок камеры печати, выбери PrinterPhoto. Для выбора файла или запуска новой печати выбери PrintFiles: пользователь сам выбирает и подтверждает файл. Для загрузки файла выбери UploadHelp. " +
+            "Для очистки диалога выбери ResetChat. Если просят добавить напоминание без деталей — ReminderHelp, настроить время без указанного времени — TimeHelp. " +
+            "Для завершения, удаления, переноса напоминания на 15 или 60 минут выбери CompleteTask, DeleteTask, Snooze15, Snooze60. В taskText скопируй название задачи из запроса пользователя. При неизвестной длительности уточни. " +
+            "Не сообщай об успехе действий: результат сообщит бот.\\n" +
+            $"Твоя задача — понять намерение пользователя и вернуть строго JSON:\n" +
+            $"- Если пользователь просит о чем-то напомнить или создать задачу: intent = 'CreateTask', taskText = суть задачи, remindAtLocal = точное локальное время срабатывания в формате 'yyyy-MM-ddTHH:mm:ss'. Если дата не указана, но время сегодня уже прошло — ставь на завтра.\n" +
+            $"- Если просит показать список задач/напоминаний: intent = 'ListTasks'.\n" +
+            $"- Если хочет сменить/настроить часовой пояс или говорит сколько у него сейчас времени (например 'у меня сейчас 15:20'): intent = 'SetTimeZone', newOffsetMinutes = вычисленное смещение от UTC ({DateTime.UtcNow:HH:mm} UTC), кратное 15 минутам.\n" +
+            $"- Если просит справку/помощь: intent = 'Help'.\n" +
+            $"- Если просто общается: intent = 'Chat'.\n" +
+            $"В поле replyMessage напиши дружелюбный, краткий ответ на русском языке (если создал задачу — подтверди текст и время).";
+
+        return systemInstruction;
+    }
+
+    internal static IntentResult? ParseIntent(string jsonText, int userOffsetMinutes)
+    {
+        var parsed = JsonSerializer.Deserialize<GeminiIntentDto>(jsonText, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        });
+
+        if (parsed == null) return null;
+
+        var intentEnum = Enum.GetNames<UserIntent>().Contains(parsed.Intent) && Enum.TryParse<UserIntent>(parsed.Intent, out var res)
+            ? res
+            : UserIntent.Chat;
+
+        DateTime? remindAtUtc = null;
+        if (intentEnum == UserIntent.CreateTask && DateTime.TryParse(parsed.RemindAtLocal, out var localDt))
+        {
+            remindAtUtc = DateTime.SpecifyKind(localDt.AddMinutes(-userOffsetMinutes), DateTimeKind.Utc);
+        }
+
+        return new IntentResult(
+            intentEnum,
+            parsed.TaskText,
+            remindAtUtc,
+            parsed.NewOffsetMinutes,
+            parsed.ReplyMessage ?? "Готово."
+        );
+    }
 }

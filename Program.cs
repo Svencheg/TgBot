@@ -7,6 +7,16 @@ using Telegram.Bot.Types.Enums;
 if (args is ["--self-test"] or ["--self-test-stt"])
     return await BotSelfTest.RunAsync(includeVoice: args[0] == "--self-test-stt");
 
+if (args is ["--check-ollama"])
+{
+    using var client = PrivateHttp(170);
+    var llm = new LocalChatService(client, Environment.GetEnvironmentVariable("SVEN_OLLAMA_URL")!,
+        Environment.GetEnvironmentVariable("SVEN_OLLAMA_MODEL")!);
+    var check = await llm.AnalyzeMessageAsync("Что сейчас происходит с принтером?", [], 180);
+    Console.WriteLine(check.Intent);
+    return check.Intent == UserIntent.PrinterStatus ? 0 : 1;
+}
+
 using var stop = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 using var sigterm = OperatingSystem.IsLinux()
@@ -32,13 +42,22 @@ try
     var voice = config.Speech == null ? null : new VoiceTranscriptionService(sttHttp, config.Speech);
     using var cameraHttp = PrivateHttp(10);
     cameraHttp.MaxResponseContentBufferSize = 10_000_000;
-    var app = new TelegramApp(config.AllowedUsers, db, printer, local, gemini, voice, cameraHttp);
+    var endpoint = Environment.GetEnvironmentVariable("SVEN_OLLAMA_URL");
+    var ollama = endpoint == null ? null : new LocalChatService(modelHttp, endpoint,
+        Environment.GetEnvironmentVariable("SVEN_OLLAMA_MODEL") ?? "qwen-uncensored:latest");
+    var pc = config.AllowedUsers.Count == 1 && File.Exists("pc/cert.pem") ?
+        new PcControl(config.AllowedUsers.Single()) : null;
+    using var lampHttp = PrivateHttp(4);
+    var lamp = new PrinterLight(lampHttp, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        ".config", "sven-light", "light.json"));
+    var app = new TelegramApp(config.AllowedUsers, db, printer, local, gemini, voice, cameraHttp, ollama, pc, lamp);
     var me = await bot.GetMe(cancellationToken: stop.Token);
     Console.WriteLine($"@{me.Username} запущен. Для остановки нажми Ctrl+C.");
     if (config.AllowedUsers.Count == 0)
         Console.WriteLine("Доступ закрыт. В личном чате доступна только команда /id.");
 
     using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+    var pcWorker = pc?.Run(bot, lifetime.Token) ?? Task.CompletedTask;
     var reminders = new ReminderWorker(bot, db, config.AllowedUsers).StartAsync(lifetime.Token);
     var voiceQueue = new VoiceUpdateQueue(app, config.AllowedUsers, voice != null);
     var voiceWorker = voiceQueue.RunAsync(bot, lifetime.Token);
@@ -53,7 +72,7 @@ try
     finally
     {
         lifetime.Cancel();
-        try { await Task.WhenAll(reminders, voiceWorker); } catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        try { await Task.WhenAll(reminders, voiceWorker, pcWorker); } catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
     return 0;
 }
